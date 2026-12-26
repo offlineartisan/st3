@@ -511,3 +511,69 @@ macro_rules! queue_capacity {
 
 queue_capacity!(fifo, fifo_queue_capacity);
 queue_capacity!(lifo, lifo_queue_capacity);
+
+macro_rules! batch_steal_wrap_around {
+    ($flavor:ident, $rotate:ident, $test_name:ident) => {
+        #[test]
+        fn $test_name() {
+            // Exercise 1-, 2-, and 3-segment ring copies across unequal capacities and wrap points.
+            for &(src_cap, dst_cap, src_rot, dst_rot, count) in &[
+                (16usize, 16usize, 0usize, 0usize, 16usize),
+                (16, 16, 13, 0, 10),
+                (16, 16, 0, 11, 10),
+                (16, 16, 13, 11, 12),
+                (32, 16, 29, 10, 16),
+                (16, 32, 12, 27, 15),
+                (64, 64, 51, 37, 48),
+            ] {
+                let src = $flavor::Worker::new(src_cap);
+                let dst = $flavor::Worker::new(dst_cap);
+                $rotate(&src, src_rot);
+                $rotate(&dst, dst_rot);
+
+                for i in 0..count {
+                    src.push(TestValue::new(i)).unwrap();
+                }
+
+                let stolen = src.stealer().steal(&dst, |n| n).unwrap();
+                assert_eq!(stolen, count);
+                assert!(src.is_empty());
+
+                // Also verify steal_and_pop with wrap-around back into src.
+                let (popped, moved) = dst.stealer().steal_and_pop(&src, |n| n).unwrap();
+                assert_eq!(*popped, count - 1);
+                assert_eq!(moved, count - 1);
+                assert!(dst.is_empty());
+
+                let mut drained = Vec::with_capacity(count - 1);
+                while let Some(v) = src.pop() {
+                    drained.push(*v);
+                }
+                if stringify!($flavor) == "lifo" {
+                    drained.reverse();
+                }
+                assert_eq!(drained, (0..count - 1).collect::<Vec<_>>());
+            }
+
+            // Verify self-steal with multi-item wrap-around across the ring boundary.
+            let worker = $flavor::Worker::new(16);
+            $rotate(&worker, 13);
+            for i in 0..8 {
+                worker.push(TestValue::new(i)).unwrap();
+            }
+            let moved = worker.stealer().steal(&worker, |n| n).unwrap();
+            assert_eq!(moved, 8);
+            let mut out = Vec::with_capacity(8);
+            while let Some(v) = worker.pop() {
+                out.push(*v);
+            }
+            if stringify!($flavor) == "lifo" {
+                out.reverse();
+            }
+            assert_eq!(out, (0..8).collect::<Vec<_>>());
+        }
+    };
+}
+
+batch_steal_wrap_around!(fifo, fifo_rotate, fifo_batch_steal_wrap_around);
+batch_steal_wrap_around!(lifo, lifo_rotate, lifo_batch_steal_wrap_around);

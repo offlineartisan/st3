@@ -42,6 +42,8 @@ use core::alloc::Layout;
 use core::iter::FusedIterator;
 use core::mem::{transmute, MaybeUninit};
 use core::panic::{RefUnwindSafe, UnwindSafe};
+#[cfg(not(all(test, st3_loom)))]
+use core::ptr;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 
 use crossbeam_utils::CachePadded;
@@ -103,7 +105,10 @@ impl<T> Queue<T> {
     #[inline]
     unsafe fn read_at(&self, position: UnsignedShort) -> T {
         let index = (position & self.mask) as usize;
-        (*self.buffer).as_ref()[index].with(|slot| slot.read().assume_init())
+        debug_or_loom_assert!(index < self.buffer.len());
+        self.buffer
+            .get_unchecked(index)
+            .with(|slot| slot.read().assume_init())
     }
 
     /// Write an item at the given position.
@@ -123,7 +128,59 @@ impl<T> Queue<T> {
     #[inline]
     unsafe fn write_at(&self, position: UnsignedShort, item: T) {
         let index = (position & self.mask) as usize;
-        (*self.buffer).as_ref()[index].with_mut(|slot| slot.write(MaybeUninit::new(item)));
+        debug_or_loom_assert!(index < self.buffer.len());
+        self.buffer
+            .get_unchecked(index)
+            .with_mut(|slot| slot.write(MaybeUninit::new(item)));
+    }
+
+    /// Move `count` initialized items starting at `src_start` into `dest`
+    /// starting at `dest_start`.
+    ///
+    /// # Safety
+    ///
+    /// All source slots in `[src_start, src_start + count)` must be initialized
+    /// and exclusively readable by the caller, all destination slots in
+    /// `[dest_start, dest_start + count)` must be exclusively writable by the
+    /// caller, and the mapped physical slot ranges must not overlap.
+    #[inline]
+    unsafe fn copy_to(
+        &self,
+        src_start: UnsignedShort,
+        dest: &Queue<T>,
+        dest_start: UnsignedShort,
+        count: UnsignedShort,
+    ) {
+        if count == 0 {
+            return;
+        }
+        #[cfg(all(test, st3_loom))]
+        {
+            for offset in 0..count {
+                let item = self.read_at(src_start.wrapping_add(offset));
+                dest.write_at(dest_start.wrapping_add(offset), item);
+            }
+        }
+        #[cfg(not(all(test, st3_loom)))]
+        {
+            let mut remaining = count as usize;
+            let mut src_idx = (src_start & self.mask) as usize;
+            let mut dst_idx = (dest_start & dest.mask) as usize;
+            let src_cap = self.buffer.len();
+            let dst_cap = dest.buffer.len();
+            let src_mask = self.mask as usize;
+            let dst_mask = dest.mask as usize;
+            let src_ptr = self.buffer.as_ptr() as *const MaybeUninit<T>;
+            let dst_ptr = dest.buffer.as_ptr() as *mut MaybeUninit<T>;
+
+            while remaining > 0 {
+                let chunk = remaining.min(src_cap - src_idx).min(dst_cap - dst_idx);
+                ptr::copy_nonoverlapping(src_ptr.add(src_idx), dst_ptr.add(dst_idx), chunk);
+                remaining -= chunk;
+                src_idx = (src_idx + chunk) & src_mask;
+                dst_idx = (dst_idx + chunk) & dst_mask;
+            }
+        }
     }
 
     /// Attempt to book `N` items for stealing where `N` is specified by a
@@ -660,12 +717,10 @@ impl<T> Stealer<T> {
 
         debug_or_loom_assert!(transfer_count <= dest_free_capacity);
 
-        // Move all items but the last to the destination queue.
-        for offset in 0..transfer_count {
-            unsafe {
-                let item = self.queue.read_at(old_head.wrapping_add(offset));
-                dest.queue.write_at(dest_tail.wrapping_add(offset), item);
-            }
+        // Move the stolen items to the destination queue.
+        unsafe {
+            self.queue
+                .copy_to(old_head, &dest.queue, dest_tail, transfer_count);
         }
 
         // Make the moved items visible by updating the destination tail position.
@@ -732,11 +787,9 @@ impl<T> Stealer<T> {
         debug_or_loom_assert!(transfer_count <= dest_free_capacity);
 
         // Move all items but the last to the destination queue.
-        for offset in 0..transfer_count {
-            unsafe {
-                let item = self.queue.read_at(old_head.wrapping_add(offset));
-                dest.queue.write_at(dest_tail.wrapping_add(offset), item);
-            }
+        unsafe {
+            self.queue
+                .copy_to(old_head, &dest.queue, dest_tail, transfer_count);
         }
 
         // Read the last item.
